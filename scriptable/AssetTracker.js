@@ -14,6 +14,7 @@
 // 스크립트를 바꿔도 데이터(assets.json)는 그대로 유지됩니다.
 //
 // 변경 이력
+//   2026-12-25  버그 수정: 두세 번 수정 후 종목 탭이 안 되던 문제 (탭하면 표를 닫고 입력 후 새 표를 띄우는 방식)
 //   2026-11-28  버그 수정: 여러 번 수정하면 다음 항목 탭이 먹히지 않던 문제 (수정 후 전체 시세 재조회 제거)
 //   2026-11-23  새 종목 추가 시 계좌 선택, 계좌 변경, 추가 매수/매도(평균 매입가 자동 계산)
 //   2026-10-28  나이·투자성향 설정(방어력 기준 조절), 월별 스냅샷에 점수 저장
@@ -22,7 +23,7 @@
 //   2026-10-05  최초 작성: 계좌별 목록, 시세 점검, JSON 가져오기(추가/덮어쓰기),
 //               국내/해외 구분, 달러 기준 등락률, 포트폴리오 분석, 월별 자산 추이
 
-const VERSION = "2026-11-28";
+const VERSION = "2026-12-25";
 const FILE = "assets.json";
 const BASE = "KRW";
 const TYPES = [
@@ -854,43 +855,22 @@ function cell(text, opts = {}) {
   return c;
 }
 
-// ---------- 화면 갱신 제어 ----------
-// [버그 수정 2026-11-28] 수정할 때마다 전체 시세(40여 종목)를 다시 받아오느라 탭 처리가 몇 초~10초 넘게
-// 끝나지 않았고, 그 사이 다음 탭이 무시되거나, 알림창이 열려 있는 동안 백그라운드 새로고침이 표를
-// 다시 그려 탭이 먹히지 않는 상태가 될 수 있었다.
-// - 수정/추가/삭제 후에는 네트워크를 기다리지 않고 저장된 시세로 바로 다시 그린다.
-// - 시세가 없는 종목(새 종목·심볼 변경)만 백그라운드로 조회한다.
-// - 알림창이 열려 있는 동안(busy)에는 표를 다시 그리지 않고, 창이 닫힌 뒤 한 번에 그린다.
-const ui = { busy: false, pending: false, refreshing: false };
+// ---------- 화면 제어 ----------
+// [버그 수정 2026-12-25] 표를 띄운 채로 그 위에 입력창을 열고 표를 다시 그리는 방식은
+// 두세 번 수정하면 탭이 먹히지 않는 문제가 남았다. 그래서 방식을 바꿈:
+//   탭 → 표를 닫음 → 입력창 처리 → 새 표를 만들어 다시 띄움
+// 매번 새 표를 쓰므로 이전 탭 처리 상태가 남지 않는다. (계좌 접힘 상태는 유지)
+const screen = { table: null, action: null, refreshing: false };
 
-function redraw(table, db) {
-  if (ui.busy) {
-    ui.pending = true;
-    return;
-  }
-  ui.pending = false;
-  render(table, db);
-  table.reload();
-}
-
-// 알림창 흐름(수정·추가·도구·분석)을 한 번에 하나만 실행하고, 끝나면 즉시 다시 그림
-async function interact(table, db, fn) {
-  if (ui.busy) return;
-  ui.busy = true;
-  let changed = false;
-  try {
-    changed = await fn();
-  } catch (e) {
-    console.error(e);
-  } finally {
-    ui.busy = false;
-  }
-  if (changed || ui.pending) redraw(table, db);
-  if (changed) fetchMissing(table, db);
+// 지금 떠 있는 표가 있으면 다시 그림
+function redraw(db) {
+  if (!screen.table) return;
+  render(screen.table, db);
+  screen.table.reload();
 }
 
 // 시세나 환율이 아직 없는 것만 백그라운드로 조회
-function fetchMissing(table, db) {
+function fetchMissing(db) {
   const syms = [...new Set(db.items.filter((i) => TYPES.find((t) => t.key === i.type)?.live && i.symbol && !db.cache[i.symbol]).map((i) => i.symbol))];
   const curs = [...new Set(db.items.map((i) => i.currency).filter((c) => c && c !== BASE && !db.fx[c]))];
   if (!syms.length && !curs.length) return;
@@ -898,20 +878,52 @@ function fetchMissing(table, db) {
   curs.forEach((c) => jobs.push(yahoo(`${c}${BASE}=X`).then((q) => (db.fx[c] = { rate: q.price, prev: q.prev })).catch(() => {})));
   Promise.all(jobs).then(() => {
     saveDB(db);
-    redraw(table, db);
+    redraw(db);
   });
 }
 
 // 전체 시세 새로고침 (백그라운드, 동시에 하나만)
-function refreshInBackground(table, db) {
-  if (ui.refreshing) return;
-  ui.refreshing = true;
+function refreshInBackground(db) {
+  if (screen.refreshing) return;
+  screen.refreshing = true;
   refresh(db)
     .catch((e) => console.error(e))
     .then(() => {
-      ui.refreshing = false;
-      redraw(table, db);
+      screen.refreshing = false;
+      redraw(db);
     });
+}
+
+const wait = (ms) => new Promise((resolve) => Timer.schedule(ms, false, resolve));
+
+// 표 표시 → 탭한 작업 실행 → 다시 표시. 작업 없이 닫으면 종료.
+async function runApp(db) {
+  let first = true;
+  while (true) {
+    screen.action = null;
+    const table = new UITable();
+    table.showSeparators = true;
+    render(table, db);
+    screen.table = table;
+    const closed = table.present(false);
+    if (first) refreshInBackground(db);
+    first = false;
+    await closed;
+    screen.table = null;
+    await wait(400); // 표가 닫히는 애니메이션이 끝난 뒤에 입력창을 연다
+    const action = screen.action;
+    if (!action) break;
+    try {
+      if (await action()) fetchMissing(db);
+    } catch (e) {
+      const err = new Alert();
+      err.title = "오류";
+      err.message = `${e && e.message ? e.message : e}\n(line ${e && e.line ? e.line : "?"})`;
+      err.addAction("확인");
+      await err.presentAlert();
+    }
+    await wait(300);
+  }
 }
 
 const collapsed = new Set();
@@ -939,18 +951,21 @@ function render(table, db) {
   const bar = new UITableRow();
   bar.height = 48;
   const add = UITableCell.button("＋ 추가");
-  add.onTap = () => interact(table, db, () => editItem(db, null));
+  add.dismissOnTap = true;
+  add.onTap = () => (screen.action = () => editItem(db, null));
   const ref = UITableCell.button("↻ 새로고침");
-  ref.onTap = () => refreshInBackground(table, db);
+  ref.onTap = () => refreshInBackground(db);
   const tools = UITableCell.button("⋯ 도구");
+  tools.dismissOnTap = true;
   tools.onTap = () =>
-    interact(table, db, async () => {
+    (screen.action = async () => {
       await toolsMenu(db);
       return true;
     });
   const rep = UITableCell.button("📊 분석");
+  rep.dismissOnTap = true;
   rep.onTap = () =>
-    interact(table, db, async () => {
+    (screen.action = async () => {
       await showReport(db);
       return false;
     });
@@ -971,7 +986,7 @@ function render(table, db) {
     head2.onSelect = () => {
       if (collapsed.has(a.name)) collapsed.delete(a.name);
       else collapsed.add(a.name);
-      redraw(table, db);
+      redraw(db);
     };
     table.addRow(head2);
     if (!open) continue;
@@ -981,7 +996,7 @@ function render(table, db) {
     const addItemRow = (r) => {
       const row = new UITableRow();
       row.height = 60;
-      row.dismissOnSelect = false;
+      row.dismissOnSelect = true;
       const accShare = a.value ? ((r.value / a.value) * 100).toFixed(1) : "0.0";
       const live = TYPES.find((t) => t.key === r.it.type)?.live;
       const stale = live && !db.cache[r.it.symbol] ? " · ⚠︎시세없음" : "";
@@ -995,7 +1010,7 @@ function render(table, db) {
       const subText = noPrice ? " " : foreign ? `${r.cur} ${pct(r.localDayPct)}` : "오늘";
       row.addCell(cell(noPrice ? " " : pct(dayPct), { sub: subText, color: colorOf(r.day), subColor: foreign && !noPrice ? colorOf(r.localDayPct) : COLORS.mute, right: true, weight: 3, size: 14 }));
       row.addCell(cell(money(r.value, BASE, h), { sub: noPrice ? " " : `손익 ${pct(plPct)}`, subColor: colorOf(r.pl), right: true, weight: 5, size: 15 }));
-      row.onSelect = () => interact(table, db, () => itemMenu(db, r));
+      row.onSelect = () => (screen.action = () => itemMenu(db, r));
       table.addRow(row);
     };
     for (const g of split ? GROUPS : [null]) {
@@ -1083,11 +1098,6 @@ if (config.runsInWidget) {
   await refresh(db);
   Script.setWidget(buildWidget(db));
 } else {
-  const table = new UITable();
-  table.showSeparators = true;
-  render(table, db);
-  const presented = table.present(false);
-  refreshInBackground(table, db);
-  await presented;
+  await runApp(db);
 }
 Script.complete();
