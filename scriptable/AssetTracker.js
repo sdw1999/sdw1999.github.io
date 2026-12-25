@@ -14,6 +14,7 @@
 // 스크립트를 바꿔도 데이터(assets.json)는 그대로 유지됩니다.
 //
 // 변경 이력
+//   2026-12-25.2  수정한 계좌를 맨 위에 표시, 방금 수정한 종목에 "✓ 방금 수정" 표시
 //   2026-12-25  버그 수정: 두세 번 수정 후 종목 탭이 안 되던 문제 (탭하면 표를 닫고 입력 후 새 표를 띄우는 방식)
 //   2026-11-28  버그 수정: 여러 번 수정하면 다음 항목 탭이 먹히지 않던 문제 (수정 후 전체 시세 재조회 제거)
 //   2026-11-23  새 종목 추가 시 계좌 선택, 계좌 변경, 추가 매수/매도(평균 매입가 자동 계산)
@@ -23,7 +24,7 @@
 //   2026-10-05  최초 작성: 계좌별 목록, 시세 점검, JSON 가져오기(추가/덮어쓰기),
 //               국내/해외 구분, 달러 기준 등락률, 포트폴리오 분석, 월별 자산 추이
 
-const VERSION = "2026-12-25";
+const VERSION = "2026-12-25.2";
 const FILE = "assets.json";
 const BASE = "KRW";
 const TYPES = [
@@ -860,7 +861,8 @@ function cell(text, opts = {}) {
 // 두세 번 수정하면 탭이 먹히지 않는 문제가 남았다. 그래서 방식을 바꿈:
 //   탭 → 표를 닫음 → 입력창 처리 → 새 표를 만들어 다시 띄움
 // 매번 새 표를 쓰므로 이전 탭 처리 상태가 남지 않는다. (계좌 접힘 상태는 유지)
-const screen = { table: null, action: null, refreshing: false };
+// focus/lastId: 방금 수정한 계좌를 맨 위에 올려서, 표가 다시 열려도 바로 이어서 수정할 수 있게 함
+const screen = { table: null, action: null, refreshing: false, focus: null, lastId: null };
 
 // 지금 떠 있는 표가 있으면 다시 그림
 function redraw(db) {
@@ -952,7 +954,16 @@ function render(table, db) {
   bar.height = 48;
   const add = UITableCell.button("＋ 추가");
   add.dismissOnTap = true;
-  add.onTap = () => (screen.action = () => editItem(db, null));
+  add.onTap = () =>
+    (screen.action = async () => {
+      const added = await editItem(db, null);
+      if (added) {
+        const it = db.items[db.items.length - 1];
+        screen.lastId = it.id;
+        collapsed.delete(it.account || "기타");
+      }
+      return added;
+    });
   const ref = UITableCell.button("↻ 새로고침");
   ref.onTap = () => refreshInBackground(db);
   const tools = UITableCell.button("⋯ 도구");
@@ -973,7 +984,11 @@ function render(table, db) {
   table.addRow(bar);
 
   const sorted = [...s.rows];
-  for (const a of s.accList) {
+  const last = db.items.find((i) => i.id === screen.lastId);
+  const focus = last ? last.account || "기타" : screen.focus;
+  // 방금 수정한 계좌를 맨 위로 (나머지 순서는 그대로)
+  const accList = [...s.accList].sort((x, y) => (y.name === focus) - (x.name === focus));
+  for (const a of accList) {
     const open = !collapsed.has(a.name);
     const share = s.total ? ((a.value / s.total) * 100).toFixed(1) : "0.0";
     const apl = a.value - a.cost;
@@ -1000,7 +1015,7 @@ function render(table, db) {
       const accShare = a.value ? ((r.value / a.value) * 100).toFixed(1) : "0.0";
       const live = TYPES.find((t) => t.key === r.it.type)?.live;
       const stale = live && !db.cache[r.it.symbol] ? " · ⚠︎시세없음" : "";
-      row.addCell(cell(r.it.name, { sub: `${TYPES.find((t) => t.key === r.it.type)?.label} · 계좌 내 ${accShare}%${stale}`, subColor: COLORS.mute, weight: 5, size: 15 }));
+      row.addCell(cell(r.it.name, { sub: `${r.it.id === screen.lastId ? "✓ 방금 수정 · " : ""}${TYPES.find((t) => t.key === r.it.type)?.label} · 계좌 내 ${accShare}%${stale}`, subColor: COLORS.mute, weight: 5, size: 15 }));
       const dayPct = r.value - r.day ? (r.day / (r.value - r.day)) * 100 : 0;
       const plPct = r.cost ? (r.pl / r.cost) * 100 : 0;
       const noPrice = r.it.type === "cash" || r.it.type === "manual";
@@ -1010,7 +1025,14 @@ function render(table, db) {
       const subText = noPrice ? " " : foreign ? `${r.cur} ${pct(r.localDayPct)}` : "오늘";
       row.addCell(cell(noPrice ? " " : pct(dayPct), { sub: subText, color: colorOf(r.day), subColor: foreign && !noPrice ? colorOf(r.localDayPct) : COLORS.mute, right: true, weight: 3, size: 14 }));
       row.addCell(cell(money(r.value, BASE, h), { sub: noPrice ? " " : `손익 ${pct(plPct)}`, subColor: colorOf(r.pl), right: true, weight: 5, size: 15 }));
-      row.onSelect = () => (screen.action = () => itemMenu(db, r));
+      row.onSelect = () =>
+        (screen.action = async () => {
+          screen.focus = a.name;
+          collapsed.delete(a.name);
+          const changed = await itemMenu(db, r);
+          if (changed) screen.lastId = r.it.id;
+          return changed;
+        });
       table.addRow(row);
     };
     for (const g of split ? GROUPS : [null]) {
